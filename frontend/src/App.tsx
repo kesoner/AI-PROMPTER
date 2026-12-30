@@ -1,4 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatScript } from './lib/format';
+import { findBestLine } from './lib/match';
+import { useAIFollow } from './useAIFollow';
 
 const DEFAULT_SCRIPT = `大家好，歡迎來到今天的簡報。
 這是一個基於 AI 語音辨識的自動提詞器。
@@ -10,353 +13,165 @@ const DEFAULT_SCRIPT = `大家好，歡迎來到今天的簡報。
 可以更專注於您的演講表現。
 謝謝大家的聆聽！`;
 
+/** 對焦框高度，需與 index.css 的 .fixed-focus-overlay 一致 */
+const FOCUS_HEIGHT = 280;
+/** 段落進入畫面中央上下多少範圍內就亮起 */
+const HIGHLIGHT_RADIUS = 90;
+/** 多久沒有新的辨識結果就清空顯示 */
+const RECOGNIZED_TEXT_TTL_MS = 2500;
+
 export default function App() {
   const [script, setScript] = useState(DEFAULT_SCRIPT);
   const [isPrompterMode, setIsPrompterMode] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isAIFollowEnabled, setIsAIFollowEnabled] = useState(false);
-  
-  const [fontSize, setFontSize] = useState<number>(48);
-  const [autoPlaySpeed, setAutoPlaySpeed] = useState<number>(30);
-  const [isMirror, setIsMirror] = useState<boolean>(false);
-  
-  const [currentLineIndex, setCurrentLineIndex] = useState(0);
-  const [recognizedText, setRecognizedText] = useState("");
-  
+
+  const [fontSize, setFontSize] = useState(48);
+  const [autoPlaySpeed, setAutoPlaySpeed] = useState(30);
+  const [isMirror, setIsMirror] = useState(false);
+  const [recognizedText, setRecognizedText] = useState('');
+
   const prompterBoxRef = useRef<HTMLDivElement>(null);
   const segmentRefs = useRef<(HTMLSpanElement | null)[]>([]);
-  const wsRef = useRef<WebSocket | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  
-  const animationIdRef = useRef<number | null>(null);
-  const lastTimeRef = useRef<number>(0);
-  const currentScrollRef = useRef<number>(0);
-  const searchStartIndexRef = useRef(0);
-  const clearTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const currentScrollRef = useRef(0);
+  const isTouchingRef = useRef(false);
+  // 畫面對焦的段落，也是 AI 檢索的起點
+  const focusedIndexRef = useRef(0);
 
-  const scriptLines = script.split('\n').filter(l => l.trim() !== '');
+  const scriptLines = useMemo(() => script.split('\n').filter((l) => l.trim() !== ''), [script]);
 
-  // 更新 Highlight 邏輯
-  const updateHighlight = () => {
-    if (!prompterBoxRef.current) return;
-    const boxTop = prompterBoxRef.current.scrollTop;
-    const boxHeight = prompterBoxRef.current.clientHeight;
-    const boxMid = boxTop + (boxHeight / 2);
-
+  // 更新亮起的段落，並讓 AI 的檢索起點與畫面同步
+  const updateHighlight = useCallback(() => {
+    const box = prompterBoxRef.current;
+    if (!box) return;
+    const boxMid = box.scrollTop + box.clientHeight / 2;
     let closestIndex = -1;
     let minDist = Infinity;
 
     segmentRefs.current.forEach((seg, index) => {
       if (!seg) return;
-      const segMid = seg.offsetTop + (seg.offsetHeight / 2);
-      const dist = Math.abs(boxMid - segMid);
-      const threshold = 160; 
-      if (dist < threshold) {
-        seg.classList.add('active');
-      } else {
-        seg.classList.remove('active');
-      }
-
-      // 找出視覺上最接近中央（被選中框框住）的段落
+      // 以段落邊緣計算距離，涵蓋中央時為 0，這樣很高的長段落也能正確亮起
+      const top = seg.offsetTop;
+      const dist = Math.max(top - boxMid, boxMid - (top + seg.offsetHeight), 0);
+      seg.classList.toggle('active', dist < HIGHLIGHT_RADIUS);
       if (dist < minDist) {
         minDist = dist;
         closestIndex = index;
       }
     });
 
-    // 將 AI 的檢索起點完全同步為畫面方框選中的段落
-    if (closestIndex !== -1 && closestIndex !== searchStartIndexRef.current) {
-      searchStartIndexRef.current = closestIndex;
-      setCurrentLineIndex(closestIndex);
-    }
-  };
+    if (closestIndex !== -1) focusedIndexRef.current = closestIndex;
+  }, []);
 
-  // Jump to specific index (used by AI follow)
   const jumpTo = (index: number) => {
-    if (!prompterBoxRef.current || !segmentRefs.current[index]) return;
-    const target = segmentRefs.current[index]!;
-    const boxHeight = prompterBoxRef.current.clientHeight;
-    const targetPos = target.offsetTop - (boxHeight / 2) + (target.offsetHeight / 2);
-    
-    prompterBoxRef.current.scrollTo({ top: targetPos, behavior: 'smooth' });
-    currentScrollRef.current = targetPos;
-    setTimeout(updateHighlight, 300);
+    const box = prompterBoxRef.current;
+    const target = segmentRefs.current[index];
+    if (!box || !target) return;
+    const boxMid = box.clientHeight / 2;
+    let top = target.offsetTop + target.offsetHeight / 2 - boxMid;
+    if (target.offsetHeight > FOCUS_HEIGHT) {
+      // 段落比對焦框高：從開頭顯示；已經在讀這段時不捲動，以免打斷閱讀
+      if (index === focusedIndexRef.current) return;
+      top = target.offsetTop + FOCUS_HEIGHT / 2 - boxMid;
+    }
+    box.scrollTo({ top, behavior: 'smooth' });
   };
 
-  const matchAndScroll = (newText: string) => {
-    const cleanText = newText.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
-    if (cleanText.length < 2) return;
-    
-    // 取最後 12 個字作為特徵
-    const searchPart = cleanText.length > 12 ? cleanText.slice(-12) : cleanText;
-    let bestMatchIndex = -1;
-    let highestScore = 0.3; 
-    
-    // 動態計算滑動視窗：確保搜尋範圍內至少包含 3 個「內容不重複」的有效行
-    let distinctLines = 0;
-    let maxSearch = searchStartIndexRef.current;
-    const seenTexts = new Set<string>();
-    
-    while (maxSearch < scriptLines.length && distinctLines < 3) {
-      const cleanLine = scriptLines[maxSearch].replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
-      if (cleanLine.length > 0) {
-        if (!seenTexts.has(cleanLine)) {
-          seenTexts.add(cleanLine);
-          distinctLines++;
-        }
-      }
-      maxSearch++;
-    }
-    
-    // 在動態視窗內進行比對
-    for (let i = searchStartIndexRef.current; i < maxSearch; i++) {
-      const cleanLine = scriptLines[i].replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '');
-      if (cleanLine.length === 0) continue;
-
-      let matchCount = 0;
-      let totalBigrams = Math.max(1, searchPart.length - 1);
-      
-      for (let j = 0; j < searchPart.length - 1; j++) {
-        const bigram = searchPart.substring(j, j + 2);
-        if (cleanLine.includes(bigram)) matchCount++;
-      }
-      
-      if (searchPart.length < 3) {
-        matchCount = 0;
-        totalBigrams = searchPart.length;
-        for (let char of searchPart) {
-          if (cleanLine.includes(char)) matchCount++;
-        }
-      }
-
-      const score = matchCount / totalBigrams;
-      if (score > highestScore) {
-        highestScore = score;
-        bestMatchIndex = i;
-      }
-    }
-
-    if (bestMatchIndex !== -1) {
-      setCurrentLineIndex(bestMatchIndex);
-      searchStartIndexRef.current = bestMatchIndex;
-      jumpTo(bestMatchIndex);
-    }
-  };
-
-  const scrollLoop = (time: number) => {
-    if (!isPlaying || isAIFollowEnabled) return;
-    if (!prompterBoxRef.current) return;
-
-    if (!lastTimeRef.current) lastTimeRef.current = time;
-    const dt = time - lastTimeRef.current;
-    lastTimeRef.current = time;
-
-    const speedFactor = autoPlaySpeed * 0.05;
-    if (speedFactor > 0) {
-      currentScrollRef.current += (speedFactor * dt) / 16;
-      prompterBoxRef.current.scrollTop = currentScrollRef.current;
-      updateHighlight();
-    }
-
-    if (currentScrollRef.current < prompterBoxRef.current.scrollHeight) {
-      animationIdRef.current = requestAnimationFrame(scrollLoop);
-    } else {
-      setIsPlaying(false);
-    }
-  };
+  const { status: aiStatus, error: aiError, start: startAIFollow, stop: stopAIFollow } = useAIFollow((text) => {
+    setRecognizedText(text);
+    const index = findBestLine(scriptLines, focusedIndexRef.current, text);
+    if (index !== -1) jumpTo(index);
+  });
+  const isAIActive = aiStatus !== 'idle';
 
   useEffect(() => {
-    if (isPlaying && !isAIFollowEnabled) {
-      lastTimeRef.current = 0;
-      if (prompterBoxRef.current) {
-        currentScrollRef.current = prompterBoxRef.current.scrollTop;
+    if (!recognizedText) return;
+    const timer = setTimeout(() => setRecognizedText(''), RECOGNIZED_TEXT_TTL_MS);
+    return () => clearTimeout(timer);
+  }, [recognizedText]);
+
+  // 定速捲動
+  useEffect(() => {
+    const box = prompterBoxRef.current;
+    if (!isPlaying || !box) return;
+    let frameId = 0;
+    let lastTime = 0;
+    currentScrollRef.current = box.scrollTop;
+
+    const step = (time: number) => {
+      const dt = lastTime ? time - lastTime : 0;
+      lastTime = time;
+      const maxScroll = box.scrollHeight - box.clientHeight;
+
+      if (isTouchingRef.current) {
+        // 手指拖曳時以使用者的位置為準
+        currentScrollRef.current = box.scrollTop;
+      } else {
+        const next = currentScrollRef.current + (autoPlaySpeed * 0.05 * dt) / 16;
+        currentScrollRef.current = Math.max(0, Math.min(maxScroll, next));
+        box.scrollTop = currentScrollRef.current;
       }
-      animationIdRef.current = requestAnimationFrame(scrollLoop);
-    } else {
-      if (animationIdRef.current) cancelAnimationFrame(animationIdRef.current);
-    }
-    return () => {
-      if (animationIdRef.current) cancelAnimationFrame(animationIdRef.current);
+      updateHighlight();
+
+      if (currentScrollRef.current >= maxScroll) setIsPlaying(false);
+      else frameId = requestAnimationFrame(step);
     };
-  }, [isPlaying, isAIFollowEnabled, autoPlaySpeed]);
+    frameId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frameId);
+  }, [isPlaying, autoPlaySpeed, updateHighlight]);
+
+  // 版面改變後重新計算亮起的段落
+  useEffect(() => {
+    if (!isPrompterMode) return;
+    updateHighlight();
+    window.addEventListener('resize', updateHighlight);
+    return () => window.removeEventListener('resize', updateHighlight);
+  }, [isPrompterMode, fontSize, updateHighlight]);
 
   const togglePlay = () => {
-    if (isAIFollowEnabled) stopAIFollow();
+    stopAIFollow();
     setIsPlaying(!isPlaying);
   };
 
-  const startAIFollow = async () => {
-    try {
-      if (isPlaying) setIsPlaying(false);
-      
-      wsRef.current = new WebSocket('ws://localhost:8000/ws/audio');
-      wsRef.current.onopen = () => console.log("WebSocket Connected");
-      wsRef.current.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        if (data.text) {
-          console.log("收到辨識結果:", data.text);
-          setRecognizedText(prev => {
-             // 這裡我們只顯示「當前這句話」。當使用者停頓時，定時器會清空 prev，
-             // 所以這會自然形成「一句話一句話顯示」的效果，不會無限變長。
-             const combined = prev + data.text;
-             return combined.length > 40 ? "..." + combined.slice(-40) : combined;
-          });
-          
-          // 重新設定清除計時器（例如 2.5 秒後沒有收到新字串，就清空顯示）
-          if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
-          clearTimerRef.current = setTimeout(() => {
-             setRecognizedText("");
-          }, 2500);
-
-          // 恢復使用單次 data.text 進行比對，確保 Bi-gram 的分母不會異常膨脹
-          matchAndScroll(data.text);
-        }
-      };
-      wsRef.current.onclose = () => {
-        console.log("WebSocket Disconnected");
-        stopAIFollow();
-      };
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000 } });
-      streamRef.current = stream;
-
-      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
-      audioContextRef.current = audioContext;
-
-      const source = audioContext.createMediaStreamSource(stream);
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
-
-      source.connect(processor);
-      processor.connect(audioContext.destination);
-
-      processor.onaudioprocess = (e) => {
-        const inputData = e.inputBuffer.getChannelData(0);
-        const int16Data = new Int16Array(inputData.length);
-        for (let i = 0; i < inputData.length; i++) {
-            let s = Math.max(-1, Math.min(1, inputData[i]));
-            int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-        }
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(int16Data.buffer);
-        }
-      };
-
-      setIsAIFollowEnabled(true);
-    } catch (err) {
-      console.error("啟動收音失敗:", err);
-      alert("無法啟動麥克風或連線到伺服器。請確定後端已啟動。");
-      setIsAIFollowEnabled(false);
-    }
-  };
-
-  const stopAIFollow = () => {
-    if (processorRef.current) { processorRef.current.disconnect(); processorRef.current = null; }
-    if (audioContextRef.current) { audioContextRef.current.close(); audioContextRef.current = null; }
-    if (streamRef.current) { streamRef.current.getTracks().forEach(track => track.stop()); streamRef.current = null; }
-    if (wsRef.current) { wsRef.current.close(); wsRef.current = null; }
-    setIsAIFollowEnabled(false);
-  };
-
   const toggleAIFollow = () => {
-    if (isAIFollowEnabled) stopAIFollow();
-    else startAIFollow();
+    if (isAIActive) {
+      stopAIFollow();
+      return;
+    }
+    setIsPlaying(false);
+    setRecognizedText('');
+    void startAIFollow();
+  };
+
+  const resetPrompter = () => {
+    setIsPlaying(false);
+    if (prompterBoxRef.current) prompterBoxRef.current.scrollTop = 0;
+    updateHighlight();
   };
 
   const startPrompter = () => {
-    const lines = script.split('\n').filter(l => l.trim() !== '');
-    if (lines.length === 0) return;
-    setCurrentLineIndex(0);
-    searchStartIndexRef.current = 0;
-    setRecognizedText("");
+    if (scriptLines.length === 0) return;
     setIsPrompterMode(true);
     resetPrompter();
   };
 
-  const resetPrompter = () => {
-    if (prompterBoxRef.current) {
-      prompterBoxRef.current.scrollTop = 0;
-      currentScrollRef.current = 0;
-    }
-    if (isPlaying) setIsPlaying(false);
-    setTimeout(updateHighlight, 100);
-  };
-
   const exitPrompter = () => {
     setIsPrompterMode(false);
-    if (isPlaying) setIsPlaying(false);
-    if (isAIFollowEnabled) stopAIFollow();
+    setIsPlaying(false);
+    stopAIFollow();
   };
 
-  const handleScroll = () => {
-    if (!isPlaying && prompterBoxRef.current) {
-      currentScrollRef.current = prompterBoxRef.current.scrollTop;
-      updateHighlight();
-    }
-  };
-
-  useEffect(() => {
-    if (isPrompterMode) {
-      setTimeout(updateHighlight, 100);
-    }
-  }, [isPrompterMode, fontSize]);
-
-  const autoFormatText = () => {
-    if (!script) return;
-    
-    // 1. 保留使用者原本的段落結構 (以換行為界)
-    const paragraphs = script.split(/\n+/);
-    const formattedLines: string[] = [];
-    
-    // 複合標點正則：
-    // 匹配 1：連續的基礎標點 (如 ！？ 或 。。。) 加上可選的右側括號/引號 (如 。」 或 ！）)
-    // 匹配 2：英文刪節號 (...) 或中文刪節號 (……)
-    const punctuationRegex = /([。！？；!?;，、,]+[」”’）)\]}]*|\.{3,}|…+)/g;
-    
-    // 強斷句正則：判斷是否為句子的絕對終點
-    const strongEndRegex = /([。！？；!?;]+[」”’）)\]}]*|\.{3,}|…+)\s*$/;
-
-    paragraphs.forEach(para => {
-      // 2. 在標點符號群組後方插入隱藏的分割標記「|」
-      const clauses = para
-        .replace(punctuationRegex, '$1|')
-        .split('|')
-        .filter(c => c.trim().length > 0);
-        
-      let currentLine = "";
-      
-      clauses.forEach(clause => {
-        if (currentLine.length === 0) {
-          currentLine = clause.trimStart();
-        } else {
-          const currentIsStrongEnd = strongEndRegex.test(currentLine);
-          const combinedLength = currentLine.replace(/\s/g, '').length + clause.replace(/\s/g, '').length;
-          
-          // 放寬字數閾值至 26 字，適合習慣將字體調小或螢幕較寬的使用者
-          if (!currentIsStrongEnd && combinedLength <= 26) {
-             currentLine += clause; 
-          } else {
-            formattedLines.push(currentLine.trimEnd());
-            currentLine = clause.trimStart();
-          }
-        }
-      });
-      
-      if (currentLine.trim().length > 0) {
-        formattedLines.push(currentLine.trimEnd());
-      }
-    });
-    
-    setScript(formattedLines.join('\n'));
+  // 播放中由動畫控制位置，因此將滾輪位移加進去，讓使用者仍可手動調整
+  const handleWheel = (e: React.WheelEvent) => {
+    if (!isPlaying || !prompterBoxRef.current) return;
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? prompterBoxRef.current.clientHeight : 1;
+    currentScrollRef.current += e.deltaY * unit;
   };
 
   return (
     <>
       {/* 編輯介面 */}
-      <div id="editor-overlay" className={`fixed inset-0 flex flex-col p-6 transition-all duration-700 ${isPrompterMode ? 'opacity-0 pointer-events-none scale-105' : 'opacity-100 scale-100'}`}>
-          <div className="max-w-2xl mx-auto w-full flex flex-col h-full justify-center">
+      <div id="editor-overlay" inert={isPrompterMode} className={`fixed inset-0 flex flex-col p-6 transition-all duration-700 ${isPrompterMode ? 'opacity-0 pointer-events-none scale-105' : 'opacity-100 scale-100'}`}>
+          <div className="max-w-2xl mx-auto w-full flex flex-col flex-1 min-h-0 justify-center">
               <div className="mb-8 text-center">
                   <h1 className="text-5xl font-black tracking-tighter mb-2 text-white uppercase italic">Prompter</h1>
                   <p className="text-zinc-600 text-sm font-light tracking-[0.4em] uppercase">Intelligence Vision</p>
@@ -371,7 +186,7 @@ export default function App() {
               ></textarea>
               
               <div className="flex justify-between items-center px-2">
-                  <button onClick={autoFormatText} className="flex items-center space-x-2 text-zinc-400 hover:text-white bg-white/5 hover:bg-white/10 px-6 py-4 rounded-2xl font-bold transition-all active:scale-95 border border-white/10">
+                  <button onClick={() => setScript(formatScript(script))} className="flex items-center space-x-2 text-zinc-400 hover:text-white bg-white/5 hover:bg-white/10 px-6 py-4 rounded-2xl font-bold transition-all active:scale-95 border border-white/10">
                       <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12H3"/><path d="M21 6H3"/><path d="M21 18H3"/><path d="M17 22V14"/><path d="m14 17 3-3 3 3"/></svg>
                       <span>自動斷句排版</span>
                   </button>
@@ -383,7 +198,7 @@ export default function App() {
           </div>
 
           {/* 組織版權與開發者資訊 Footer */}
-          <div className="absolute bottom-6 left-0 w-full flex flex-col items-center justify-center text-zinc-500 text-xs gap-3">
+          <div className="mt-6 flex flex-col items-center justify-center text-zinc-500 text-xs gap-3">
               <div className="flex items-center gap-3">
                   <img src="/scuai-logo.png" alt="SCUAI Logo" className="h-8 w-auto opacity-70 hover:opacity-100 transition-opacity" />
                   <span className="font-medium tracking-widest uppercase">Powered by kesoner & SCUAI</span>
@@ -400,13 +215,13 @@ export default function App() {
               <div className="guide-line guide-right"></div>
           </div>
 
-          <div className="prompter-container" id="prompter-box" ref={prompterBoxRef} onScroll={handleScroll}>
+          <div className="prompter-container" id="prompter-box" ref={prompterBoxRef} onScroll={updateHighlight} onWheel={handleWheel} onTouchStart={() => { isTouchingRef.current = true; }} onTouchEnd={() => { isTouchingRef.current = false; }} onTouchCancel={() => { isTouchingRef.current = false; }}>
               <div id="scrolling-content" className={`scrolling-content text-center font-bold ${isMirror ? 'mirror-mode' : ''}`} style={{ fontSize: `${fontSize}px` }}>
                   {scriptLines.map((line, idx) => (
                     <span 
                       key={idx} 
                       className="text-segment px-4"
-                      ref={el => segmentRefs.current[idx] = el}
+                      ref={(el) => { segmentRefs.current[idx] = el; }}
                     >
                       {line}
                     </span>
@@ -416,18 +231,24 @@ export default function App() {
       </div>
 
       {/* 底部顯示目前的辨識狀態 */}
-      {isAIFollowEnabled && (
-        <div className="fixed top-6 left-1/2 -translate-x-1/2 px-6 py-2 bg-zinc-900/80 border border-white/10 rounded-full backdrop-blur-md z-[70] text-center shadow-xl">
-          <p className="text-xs text-zinc-400 font-mono flex items-center gap-3">
-            <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse"></span>
-            <span className="shrink-0 text-blue-400 font-bold tracking-widest">LIVE</span> 
-            <span className="text-white font-medium max-w-[300px] truncate">{recognizedText || "等待語音輸入..."}</span>
-          </p>
+      {(isAIActive || aiError) && (
+        <div role="status" className="fixed top-6 left-1/2 -translate-x-1/2 px-6 py-2 bg-zinc-900/80 border border-white/10 rounded-full backdrop-blur-md z-[70] text-center shadow-xl">
+          {aiError ? (
+            <p className="text-xs text-red-400 font-medium">{aiError}</p>
+          ) : (
+            <p className="text-xs text-zinc-400 font-mono flex items-center gap-3">
+              <span className={`w-2 h-2 rounded-full animate-pulse ${aiStatus === 'live' ? 'bg-blue-500' : 'bg-amber-500'}`}></span>
+              {aiStatus === 'live' && <span className="shrink-0 text-blue-400 font-bold tracking-widest">LIVE</span>}
+              <span className="text-white font-medium max-w-[300px] truncate">
+                {aiStatus === 'live' ? recognizedText || '等待語音輸入...' : '連線中...'}
+              </span>
+            </p>
+          )}
         </div>
       )}
 
       {/* 懸浮控制列 */}
-      <div className="fixed bottom-8 left-1/2 -translate-x-1/2 flex items-center p-4 glass-panel z-[80] shadow-2xl space-x-4">
+      <div inert={!isPrompterMode} className="fixed bottom-8 left-1/2 -translate-x-1/2 flex items-center p-4 glass-panel z-[80] shadow-2xl space-x-4">
           
           {/* 滾動速度 */}
           <div className="flex flex-col px-3 space-y-1.5">
@@ -449,8 +270,8 @@ export default function App() {
 
           {/* 按鈕組 */}
           <div className="flex items-center space-x-2 border-l border-white/10 pl-2">
-              <button id="ai-btn" onClick={toggleAIFollow} className={`glass-btn ${isAIFollowEnabled ? 'bg-blue-600/30 border-blue-500/50 animate-pulse' : ''}`} title="AI 跟讀">
-                  <svg id="ai-icon" xmlns="http://www.w3.org/2000/svg" className={`transition-colors ${isAIFollowEnabled ? 'text-blue-400' : 'text-zinc-400'}`} width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4"/><path d="M19 17v4"/><path d="M3 5h4"/><path d="M17 19h4"/></svg>
+              <button id="ai-btn" onClick={toggleAIFollow} className={`glass-btn ${isAIActive ? 'bg-blue-600/30 border-blue-500/50 animate-pulse' : ''}`} title="AI 跟讀">
+                  <svg id="ai-icon" xmlns="http://www.w3.org/2000/svg" className={`transition-colors ${isAIActive ? 'text-blue-400' : 'text-zinc-400'}`} width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4"/><path d="M19 17v4"/><path d="M3 5h4"/><path d="M17 19h4"/></svg>
               </button>
               
               <button onClick={() => setIsMirror(!isMirror)} className={`glass-btn ${isMirror ? 'border-white/40 bg-white/10' : ''}`} title="鏡像模式">

@@ -36,11 +36,23 @@
 cd backend
 
 # 安裝依賴套件 (推薦使用虛擬環境)
-pip install fastapi uvicorn faster-whisper numpy websockets
+pip install -r requirements.txt
 
 # 啟動 FastAPI 伺服器 (預設運行於 http://localhost:8000)
 python server.py
 ```
+
+可用環境變數調整設定：
+
+| 變數 | 預設值 | 說明 |
+|---|---|---|
+| `PROMPTER_MODEL` | `medium` | Whisper 模型大小；沒有 GPU 時建議改用 `small` 或 `base` |
+| `PROMPTER_OPENCC` | `s2tw` | 辨識文字的繁簡轉換；講稿是簡體時設為 `t2s`，設為空字串則不轉換 |
+| `PROMPTER_HOST` / `PROMPTER_PORT` | `127.0.0.1` / `8000` | 監聽位址 |
+| `PROMPTER_ALLOWED_ORIGIN_REGEX` | 僅限本機 | 允許連線的網頁來源 |
+| `PROMPTER_LOG_TRANSCRIPTS` | 關閉 | 設為 `1` 會將辨識文字寫入 `api_record.log` |
+
+前端若要連到其他後端位址，請設定 `VITE_WS_URL`。
 
 ### 2. 前端環境設置 (Frontend)
 
@@ -55,6 +67,13 @@ npm install
 
 # 啟動 Vite 開發伺服器 (預設運行於 http://localhost:5173 或 5174)
 npm run dev
+```
+
+### 3. 執行測試
+
+```bash
+cd frontend && npm test
+cd backend && pip install httpx && python -m unittest test_server
 ```
 
 ---
