@@ -36,7 +36,7 @@
 cd backend
 
 # 安裝依賴套件 (推薦使用虛擬環境)
-pip install fastapi uvicorn faster-whisper numpy websockets
+pip install -r requirements.txt
 
 # 啟動 FastAPI 伺服器 (預設運行於 http://localhost:8000)
 python server.py
@@ -56,6 +56,15 @@ npm install
 # 啟動 Vite 開發伺服器 (預設運行於 http://localhost:5173 或 5174)
 npm run dev
 ```
+
+### 3. 環境設定（選填）
+
+| 變數 | 位置 | 預設值 | 說明 |
+| --- | --- | --- | --- |
+| `WHISPER_MODEL` | 後端 | `medium` | Whisper 模型大小，例如 `base`、`small` |
+| `HOST` / `PORT` | 後端 | `127.0.0.1` / `8000` | 要讓區網其他裝置連線時把 `HOST` 設為 `0.0.0.0` |
+| `ALLOWED_ORIGINS` | 後端 | `http://localhost:5173` 等 | 允許連線的前端網址，逗號分隔 |
+| `VITE_WS_URL` | 前端 `.env.local` | `ws://localhost:8000/ws/audio` | 後端 WebSocket 位址 |
 
 ---
 
@@ -83,4 +92,8 @@ npm run dev
 ---
 
 > **Powered by kesoner & SCUAI**  
-> ✉️ 聯絡我們：kesoner666@com
+> ✉️ 聯絡我們：kesoner666@gmail.com
+
+## 授權
+
+本專案採用 [MIT License](LICENSE)。

@@ -36,16 +36,25 @@ logging.basicConfig(
 app = FastAPI()
 
 # 允許跨域請求
+# 允許的前端來源，可用環境變數 ALLOWED_ORIGINS 以逗號分隔覆寫
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # 初始化 Faster-Whisper 模型
-MODEL_SIZE = "medium"
+MODEL_SIZE = os.getenv("WHISPER_MODEL", "medium")
 logging.info(f"Loading Whisper model '{MODEL_SIZE}'...")
 try:
     model = WhisperModel(MODEL_SIZE, device="cuda", compute_type="float16")
@@ -62,8 +71,25 @@ except Exception as e:
 def read_root():
     return {"status": "Whisper STT Server is running"}
 
+def transcribe_chunk(audio_data_float32):
+    """在背景執行緒中執行，避免阻塞 asyncio 事件迴圈。"""
+    segments, _info = model.transcribe(
+        audio_data_float32,
+        language="zh",
+        beam_size=5,
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=500)
+    )
+    return "".join(segment.text for segment in segments)
+
+
 @app.websocket("/ws/audio")
 async def websocket_audio_endpoint(websocket: WebSocket):
+    origin = websocket.headers.get("origin")
+    if origin and origin not in ALLOWED_ORIGINS:
+        logging.warning(f"Rejected WebSocket from origin {origin}")
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     client_ip = websocket.client.host
     logging.info(f"Client connected from {client_ip}")
@@ -83,37 +109,22 @@ async def websocket_audio_endpoint(websocket: WebSocket):
             
             # 如果累積的音訊長度達到設定的 chunk size，就進行辨識
             if len(audio_buffer) >= CHUNK_SIZE:
-                # 將 bytes 轉為 numpy array (int16)
-                audio_data_int16 = np.frombuffer(audio_buffer, dtype=np.int16)
-                # 轉為 float32 並正規化到 [-1.0, 1.0]
+                # 只取一個完整的 chunk 辨識，剩下的留到下一輪，避免同一段音訊被辨識兩次
+                chunk = bytes(audio_buffer[:CHUNK_SIZE])
+                audio_buffer = audio_buffer[CHUNK_SIZE:]
+
+                # 將 bytes 轉為 numpy array (int16)，再轉為 float32 並正規化到 [-1.0, 1.0]
+                audio_data_int16 = np.frombuffer(chunk, dtype=np.int16)
                 audio_data_float32 = audio_data_int16.astype(np.float32) / 32768.0
-                
-                # 執行語音辨識 (這裡可以調整參數，例如開啟 vad_filter 來過濾無聲段落)
-                # 記錄我們正在推論
-                logging.info(f"Processing audio chunk of size {len(audio_buffer)} bytes")
-                segments, info = model.transcribe(
-                    audio_data_float32, 
-                    language="zh",
-                    beam_size=5,
-                    vad_filter=True,
-                    vad_parameters=dict(min_silence_duration_ms=500)
-                )
-                
-                text_result = ""
-                for segment in segments:
-                    text_result += segment.text
-                
+
+                logging.info(f"Processing audio chunk of size {len(chunk)} bytes")
+                text_result = await asyncio.to_thread(transcribe_chunk, audio_data_float32)
+
                 if text_result.strip():
-                    logging.info(f"Recognized: {text_result.strip()}")
-                    # 回傳辨識結果
+                    logging.info(f"Recognized {len(text_result.strip())} characters")
                     await websocket.send_json({"text": text_result.strip()})
                 else:
-                    # 如果辨識為空，可以稍微印個提示 (不傳給前端)
                     logging.debug("Processed chunk, but no speech detected (or filtered by VAD).")
-                
-                # 保留未處理完的殘餘資料，並建立新的 bytearray 物件
-                # 這樣可以避免 numpy array 鎖定舊記憶體導致的 "object cannot be re-sized" 錯誤
-                audio_buffer = audio_buffer[CHUNK_SIZE:]
 
     except WebSocketDisconnect:
         logging.info("Client disconnected")
@@ -121,9 +132,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
         logging.error(f"Error: {e}")
         try:
             await websocket.close()
-        except:
+        except Exception:
             pass
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # 預設只在本機提供服務；若要讓區網其他裝置連線，可設定 HOST=0.0.0.0
+    uvicorn.run(app, host=os.getenv("HOST", "127.0.0.1"), port=int(os.getenv("PORT", "8000")))
