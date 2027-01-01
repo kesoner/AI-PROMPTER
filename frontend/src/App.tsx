@@ -191,7 +191,7 @@ export default function App() {
     try {
       if (isPlaying) setIsPlaying(false);
       
-      wsRef.current = new WebSocket('ws://localhost:8000/ws/audio');
+      wsRef.current = new WebSocket(import.meta.env.VITE_WS_URL ?? 'ws://localhost:8000/ws/audio');
       wsRef.current.onopen = () => console.log("WebSocket Connected");
       wsRef.current.onmessage = (event) => {
         const data = JSON.parse(event.data);
