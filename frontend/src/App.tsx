@@ -203,7 +203,7 @@ export default function App() {
                   <img src="/scuai-logo.png" alt="SCUAI Logo" className="h-8 w-auto opacity-70 hover:opacity-100 transition-opacity" />
                   <span className="font-medium tracking-widest uppercase">Powered by kesoner & SCUAI</span>
               </div>
-              <a href="mailto:kesoner666@com" className="hover:text-blue-400 transition-colors tracking-widest">kesoner666@com</a>
+              <a href="mailto:kesoner666@gmail.com" className="hover:text-blue-400 transition-colors tracking-widest">kesoner666@gmail.com</a>
           </div>
       </div>
 

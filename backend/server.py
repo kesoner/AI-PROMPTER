@@ -41,17 +41,19 @@ from opencc import OpenCC
 from audio_window import SAMPLE_RATE, AudioWindow
 
 # 可用環境變數調整的設定
-HOST = os.environ.get("PROMPTER_HOST", "127.0.0.1")
-PORT = int(os.environ.get("PROMPTER_PORT", "8000"))
-MODEL_SIZE = os.environ.get("PROMPTER_MODEL", "medium")
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
+MODEL_SIZE = os.environ.get("WHISPER_MODEL", "medium")
 # OpenCC 轉換設定：預設轉為繁體。講稿是簡體時設為 t2s，設為空字串則不轉換
-OPENCC_CONFIG = os.environ.get("PROMPTER_OPENCC", "s2tw")
-# 允許連線的網頁來源 (正規表示式)，預設只允許本機
-ALLOWED_ORIGIN_REGEX = os.environ.get(
-    "PROMPTER_ALLOWED_ORIGIN_REGEX", r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?"
+OPENCC_CONFIG = os.environ.get("OPENCC_CONFIG", "s2tw")
+# 允許連線的前端網址 (逗號分隔)，未設定時允許本機的任何連接埠
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ALLOWED_ORIGIN_REGEX = (
+    "|".join(re.escape(origin) for origin in ALLOWED_ORIGINS)
+    or r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?"
 )
 # 講稿可能含敏感內容，預設不將辨識文字寫入日誌
-LOG_TRANSCRIPTS = os.environ.get("PROMPTER_LOG_TRANSCRIPTS") == "1"
+LOG_TRANSCRIPTS = os.environ.get("LOG_TRANSCRIPTS") == "1"
 
 converter = OpenCC(OPENCC_CONFIG) if OPENCC_CONFIG else None
 

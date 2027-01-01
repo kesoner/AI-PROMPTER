@@ -59,7 +59,7 @@ Python 後端 (`server.py`) 執行時，會在終端機輸出以下日誌，供�
 
 ### 運行與通訊日誌
 - \`Client connected\`：前端網頁成功建立 WebSocket 連線。
-- \`Recognized: [字數] chars\`：模型成功將一段音訊轉換為文字，並準備推播給前端。此日誌可作為比對延遲的參考基準。預設只記錄字數；設定 `PROMPTER_LOG_TRANSCRIPTS=1` 才會寫入辨識文字。
+- \`Recognized: [字數] chars\`：模型成功將一段音訊轉換為文字，並準備推播給前端。此日誌可作為比對延遲的參考基準。預設只記錄字數；設定 `LOG_TRANSCRIPTS=1` 才會寫入辨識文字。
 - \`Client disconnected\`：前端網頁主動關閉連線 (例如停止提詞或關閉網頁)。
 - \`Recognition failed\`：辨識過程發生錯誤，連線會關閉。
 - \`Invalid audio message\`：收到的音訊格式不正確。
